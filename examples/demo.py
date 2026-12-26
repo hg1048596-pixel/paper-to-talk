@@ -89,7 +89,15 @@ def create(root, template=None):
                 pg.insert_text((40, 48 + 36 * i), line, fontsize=14 if i else 20)
         doc.save(src / "note.pdf")
     subprocess.run(
-        [sys.executable, "-B", str(SCRIPTS / "brief.py"), "--input", str(src), "--work", str(work)],
+        [
+            sys.executable,
+            "-B",
+            str(SCRIPTS / "brief.py"),
+            "--input",
+            str(src),
+            "--work",
+            str(work),
+        ],
         check=True,
     )
     plan = load(work / "skeleton.json")
@@ -110,7 +118,9 @@ def create(root, template=None):
             ),
             "short": fact(2, "result", "Short window 3.75 mV"),
             "long": fact(2, "result", "Long window 2.50 mV"),
-            "limit": fact(2, "limit", "Only one trace was available.", show="one trace", pages=[3]),
+            "limit": fact(
+                2, "limit", "Only one trace was available.", show="one trace", pages=[3]
+            ),
             "latency": fact(2, "limit", "We did not measure latency.", show="latency", pages=[3]),
         },
         main_result="On this trace the longer window had lower mean absolute error. Latency remains unknown.",
@@ -238,6 +248,10 @@ def trials(root, original):
         ("limit", "@limit"),
         ("difference", "recomputed"),
         ("scope", "@table"),
+        ("direction", "reversed effect"),
+        ("negation", "denies"),
+        ("summary", "main_result"),
+        ("notes", "speaker notes only repeat"),
     ]:
         plan = deepcopy(original)
         result = plan["slides"][1]
@@ -253,6 +267,14 @@ def trials(root, original):
             plan["slides"][2]["title"] = "The result needs a follow-up"
         elif action == "difference":
             result["title"] = result["title"].replace("1.25", "1.20")
+        elif action == "direction":
+            result["title"] = result["title"].replace("cut error", "raised error")
+        elif action == "negation":
+            plan["slides"][2]["body"][0] = "The study measured latency."
+        elif action == "summary":
+            plan["main_result"] = "The two readings differ by 8.12 mV."
+        elif action == "notes":
+            result["notes"] = result["title"]
         elif action == "scope":
             block["caption"] = "Both measurements come from one trace."
         save(root / "work/plan.json", plan)
@@ -283,7 +305,9 @@ def trials(root, original):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--test", action="store_true")
-    ap.add_argument("--template", type=Path, help="compatible layout2 with title and content slot 1")
+    ap.add_argument(
+        "--template", type=Path, help="compatible layout2 with title and content slot 1"
+    )
     args = ap.parse_args()
     root = Path(mkdtemp(prefix="paper-to-talk-")).resolve()
     print("Synthetic example only", root, flush=True)

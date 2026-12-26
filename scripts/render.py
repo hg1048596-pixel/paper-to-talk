@@ -15,6 +15,7 @@ from xml.etree import ElementTree as ET
 from zipfile import ZipFile
 
 from evidence import key, tokens
+from visuals import contrast_ratio
 
 
 def _run(*argv, timeout=30, extra_env=None):
@@ -185,6 +186,54 @@ def _blank_text(pix, spans, scale, pixels=None):
             yield {"text": s["text"][:60], "font": s["font"]}
 
 
+def _contrast(pix, spans, scale, item, report):
+    """Read flat local PDF backgrounds only. Do not assign a ratio to complex artwork."""
+    if pix.n != 3:
+        return
+    pixels = pix.samples
+    readings = []
+    for span in spans:
+        if not _fold(span["text"]) or not isinstance(span.get("color"), int):
+            continue
+        x, y, r, b = (round(c * scale) for c in span["bbox"])
+        x, y, r, b = max(x, 0), max(y, 0), min(r, pix.width), min(b, pix.height)
+        if r - x < 6 or b - y < 6:
+            continue
+        ink = (span["color"] & 0xFFFFFF).to_bytes(3, "big")
+        counts = Counter()
+        for v in range(y, b, max(1, (b - y) // 22)):
+            for u in range(x, r, max(1, (r - x) // 48)):
+                pos = v * pix.stride + u * 3
+                counts[pixels[pos : pos + 3]] += 1
+        if not counts:
+            continue
+        bg, count = counts.most_common(1)[0]
+        if count < 0.55 * sum(counts.values()) or bg == ink:
+            continue
+        ratio = contrast_ratio(ink, bg)
+        readings.append(
+            dict(
+                text=span["text"][:60],
+                ink=ink.hex(),
+                background=bg.hex(),
+                ratio=round(ratio, 2),
+                size_pt=round(span["size"], 1),
+            )
+        )
+    item["contrast_samples"] = len(readings)
+    if readings:
+        item["lowest_contrast"] = min(readings, key=lambda v: v["ratio"])
+    low = [v for v in readings if v["ratio"] < 3]
+    if low:
+        item["low_contrast"] = low[:6]
+        sample = min(low, key=lambda v: v["ratio"])
+        target = report["issues"] if sample["ratio"] < 2 else report["warnings"]
+        target.append(
+            f"p{item['page']}: low PDF contrast {sample['ratio']} for {sample['text']!r}. "
+            "Check the crop and choose a permitted light or dark theme colour."
+        )
+
+
 def _compare_frames(item, spans, frames, pix, scale, report):
     n = item["page"]
     recognized = [(s, _fold(s["text"])) for s in spans]
@@ -193,7 +242,7 @@ def _compare_frames(item, spans, frames, pix, scale, report):
     spill = []
     # Assign a span only when it is distinctive enough to map to a single native frame.
     for span, phrase in recognized:
-        if len(phrase) < (5 if phrase.isascii() else 3) or phrase.isnumeric():
+        if len(phrase) < (3 if phrase.isascii() else 2) or phrase.isnumeric():
             continue
         choices = [f for f in frames if phrase in f["text"]]
         if len(choices) != 1:
@@ -277,6 +326,7 @@ def _geometry(page, item, ratio, report, pix, scale, frames=()):
         if s["text"].strip()
     ]
     item["fonts"] = sorted({s["font"] for s in spans})
+    _contrast(pix, spans, scale, item, report)
     invisible = list(_blank_text(pix, spans, scale))
     if invisible:
         item["uniform_text_crops"] = invisible[:8]

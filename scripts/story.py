@@ -10,7 +10,7 @@ from copy import deepcopy
 from decimal import ROUND_HALF_UP, Decimal, localcontext
 from difflib import SequenceMatcher
 
-from evidence import listed, mentions, numeric_context
+from evidence import listed, literal_span, mentions, numeric_context
 
 
 def normalize(text):
@@ -20,9 +20,7 @@ def normalize(text):
 def portion(ref, ev):
     row = ev.lookup(ref)
     text = ref.get("quote", row["text"]) if isinstance(ref, dict) else row["text"]
-    if not text.strip() or text not in row["text"]:
-        raise ValueError("Missing literal source span for " + row["id"] + ". Check PDF line breaks.")
-    return row, text
+    return row, literal_span(row, text)
 
 
 def compute(spec, refs, ev):
@@ -40,7 +38,13 @@ def compute(spec, refs, ev):
         ):
             raise ValueError("Use an exact quote with one unambiguous number for " + row["id"])
         operands.append(
-            dict(id=row["id"], source=row["path"], locator=row["locator"], text=text, value=values[0])
+            dict(
+                id=row["id"],
+                source=row["path"],
+                locator=row["locator"],
+                text=text,
+                value=values[0],
+            )
         )
     if len(operands) != 2:
         raise ValueError("Each contrast takes two input references")
@@ -106,7 +110,12 @@ def bind(plan, ev, issues):
             out[field] = [resolve(v) for v in listed(out[field])]
     audit = []
     for n, p in enumerate(out["slides"], 1):
-        for target in [p, p.get("title_style", {}), *p.get("blocks", []), *p.get("extras", [])]:
+        for target in [
+            p,
+            p.get("title_style", {}),
+            *p.get("blocks", []),
+            *p.get("extras", []),
+        ]:
             if "refs" in target:
                 target["refs"] = [resolve(v) for v in listed(target["refs"])]
             for col in ("cell_refs", "unit_refs"):
@@ -120,10 +129,19 @@ def bind(plan, ev, issues):
             c = compute(spec, pair, ev)
             p.setdefault("refs", []).extend(pair)
             desc = (
-                c["formula"] + " with " + ", ".join(o["id"] + "=" + o["value"] for o in c["operands"])
+                c["formula"]
+                + " with "
+                + ", ".join(o["id"] + "=" + o["value"] for o in c["operands"])
             )
             desc += ", half up to " + str(c["digits"]) + " decimals"
             p.setdefault("derived", {})[c["value"]] = desc
+            from science_guard import signed_aliases
+
+            for token in signed_aliases(c, spec, plan, p):
+                p["derived"][token] = (
+                    "Signed comparison with explicit subject and direction: " + desc
+                )
+                c.setdefault("alternates", []).append(token)
             c["slide"] = n
             audit.append(c)
     return out, audit
@@ -138,8 +156,15 @@ def _visible(rec):
 
 def presented(needle, text):
     # A number within another number or a changed sign is not a valid hit.
-    if not needle.strip() or normalize(needle) not in normalize(text):
+    if not needle.strip():
         return False
+    if normalize(needle) not in normalize(text):
+        # Word-initial capital when an English noun moves to sentence start.
+        # Keep case-sensitive symbols, mixed-case identifiers and units exact.
+        if not re.fullmatch(r"[a-z]{5,}", needle) or not re.search(
+            r"(?:^|[.!?]\s+|\n)" + re.escape(needle.capitalize()) + r"\b", text
+        ):
+            return False
     available = {v for _, v in mentions(text)}
     return all(v in available for _, v in mentions(needle))
 
@@ -188,6 +213,7 @@ def audit(plan, records, ev, calcs, issues, warnings):
             path=src["path"],
             locator=src["locator"],
             quote=text,
+            recovered_original_whitespace=f.get("quote", text) != text,
             kind=f.get("kind"),
             owner=f.get("owner"),
             required=f.get("required", True),
@@ -202,7 +228,11 @@ def audit(plan, records, ev, calcs, issues, warnings):
         n = calc["slide"]
         rec = records[n - 1]
         target = _visible(rec) + "\n" + rec["notes"]
-        v = calc["value"]
+        forms = [calc["value"], *calc.get("alternates", [])]
+        v = next(
+            (x for x in forms if presented(x + " " + (calc["unit"] or ""), target)),
+            forms[0],
+        )
         calc["found"] = presented(v, target)
         if calc["op"] == "pp":
             calc["found"] &= bool(

@@ -231,6 +231,41 @@ def paragraphs(tx, text, options, pt):
             add(r, "a:t").text = row
 
 
+def contrast_ratio(first, second):
+    """Relative luminance ratio for ordinary opaque sRGB colours."""
+
+    def luminance(rgb):
+        values = [v / 255 for v in rgb]
+        linear = [v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4 for v in values]
+        return sum(a * b for a, b in zip(linear, (0.2126, 0.7152, 0.0722)))
+
+    a, b = sorted((luminance(first), luminance(second)))
+    return (b + 0.05) / (a + 0.05)
+
+
+def table_ink(b, warnings):
+    colors = b.get("_colors") or {}
+    user = b.get("header_color")
+    default = user or "lt1"
+    try:
+        bg = bytes.fromhex(colors["accent1"])
+        options = {
+            name: contrast_ratio(bg, bytes.fromhex(colors.get(name, name)))
+            for name in dict.fromkeys([default, "lt1", "dk1", "lt2", "dk2"])
+            if name in colors or re.fullmatch(r"[0-9a-fA-F]{6}", name)
+        }
+        if options[default] < 3:
+            choice = default if user else max(options, key=options.get)
+            change = f"use theme {choice}" if choice != default else "review the locked colours"
+            warnings.append(
+                f"Header contrast {options[default]:.2f} with {default} on accent1. {change}."
+            )
+            return choice
+    except (ValueError, KeyError, TypeError):
+        warnings.append("Inspect header contrast in the PDF. Theme RGB values unavailable.")
+    return default
+
+
 def table(data, box, b, warnings):
     rows = matrix(b["table"])
     weights = b.get("widths", [max(4, max(width(row[j]) for row in rows)) for j in range(len(rows[0]))])
@@ -245,6 +280,7 @@ def table(data, box, b, warnings):
         add(grid, "a:gridCol", w=round(w * 12700))
     pt = b.get("pt", min(20, max(14, int(min((w - 12) / wt for w, wt in zip(widths, weights))))))
     tight = []
+    header_ink = table_ink(b, warnings)
     for i, row in enumerate(rows):
         tr = add(tbl, "a:tr", h=round(height * 12700))
         for j, val in enumerate(row):
@@ -252,7 +288,7 @@ def table(data, box, b, warnings):
             tx = add(cell, "a:txBody")
             add(tx, "a:bodyPr")
             add(tx, "a:lstStyle")
-            color = "lt1" if i == 0 else "dk1"
+            color = header_ink if i == 0 else "dk1"
             paragraphs(
                 tx,
                 val,
@@ -275,7 +311,13 @@ def table(data, box, b, warnings):
             f"Check {len(tight)} tight table cells (row, col): {tight[:5]}. "
             "Adjust widths, simplify labels or split at a meaningful row."
         )
-    return dict(rows=rows, pt=pt, tight_cells=tight, column_widths_pt=[round(w, 1) for w in widths])
+    return dict(
+        rows=rows,
+        pt=pt,
+        header_ink=header_ink,
+        tight_cells=tight,
+        column_widths_pt=[round(w, 1) for w in widths],
+    )
 
 
 def image_info(raw):

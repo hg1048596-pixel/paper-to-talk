@@ -259,7 +259,7 @@ def _text(v):
 
 def get_mode(order, plan):
     for _, k, value in _entries(order):
-        if k in ("mode", "task_mode", "operation_mode", "presentation_mode") and _text(value):
+        if k in ("mode", "task_mode", "operation_mode", "presentation_mode", "operation") and _text(value):
             return value
     return plan.get("mode", "")
 

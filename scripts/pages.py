@@ -7,6 +7,7 @@ from copy import deepcopy
 from bindings import audit_matrix, include_cell_refs
 from evidence import listed
 from layout_guard import protect, running_fields, stamp, visible_fixed
+from layout_review import speech_without_markers
 from package import (
     NS,
     add,
@@ -92,6 +93,12 @@ def fresh(deck, n, page, layout, style, ev, meta, warnings, issues):
     w, h = deck.wh
     ph = bind_layout(deck, layout)
     slots = layout["slots"]
+    slot_pts = {}
+    for sp in readxml(deck.data[layout["part"]]).findall("p:cSld/p:spTree/p:sp", NS):
+        tag = sp.find("p:nvSpPr/p:nvPr/p:ph", NS)
+        props = sp.find("p:txBody/a:lstStyle/a:lvl1pPr/a:defRPr", NS)
+        if tag is not None and props is not None and props.get("sz", "").isdigit():
+            slot_pts[int(tag.get("idx", "0"))] = int(props.get("sz")) / 100
     slots_by_id = {s["idx"]: s for s in slots}
     primary = next((s for s in slots if s["type"] in ("title", "ctrTitle")), None)
     available = [
@@ -102,13 +109,13 @@ def fresh(deck, n, page, layout, style, ev, meta, warnings, issues):
     title = {
         "name": "Title",
         "text": page["title"],
-        "bold": True,
-        "pt": style.get("title_pt", 30),
+        "bold": style.get("title_bold", bool(style.get("title_pt"))),
+        "pt": style.get("title_pt"),
         **page.get("title_style", {}),
     }
     if not title["text"]:
         raise ValueError("Use a real title")
-    base = dict(font=style.get("font"), pt=style.get("body_pt", 21), gap=style.get("gap", 10))
+    base = dict(font=style.get("font"), pt=style.get("body_pt"), gap=style.get("gap", 10))
     ctx = (deck, "ppt/slides/slide%d.xml" % n, links, ev.image, warnings)
     details = []
     sid = 1
@@ -123,9 +130,17 @@ def fresh(deck, n, page, layout, style, ev, meta, warnings, issues):
                 raise ValueError(f"Slide {n} duplicate or missing slot {slot}. Check inventory")
             taken.add(slot)
         start = len(warnings)
+        if "table" in block:
+            block = {**block, "_colors": meta.get("colors", {})}
         obj = shape(tree, sid, deepcopy(ph.get(slot)), block, box, ctx)
         warnings[start:] = [f"p{n} {obj['name']}: {w}" for w in warnings[start:]]
         obj["text"] = text_of(tree[-1])
+        if slot is not None and "text" in block:
+            typ = slots_by_id[slot]["type"]
+            key = "titleStyle" if typ in ("title", "ctrTitle") else "bodyStyle"
+            expected = meta.get("level1_pt", {}).get(key)
+            obj["inherited_pt"] = slot_pts.get(slot, expected)
+            obj["expected_pt"] = block.get("pt") or obj["inherited_pt"]
         refs = listed(block.get("refs", page.get("refs")))
         if "image" in block:
             refs = refs + [block["image"]]
@@ -160,6 +175,8 @@ def fresh(deck, n, page, layout, style, ev, meta, warnings, issues):
         else:
             s = primary if not j else next((s for s in available if s["idx"] not in taken), None)
             slot = s["idx"] if s else None
+        if slot is None and is_text and b.get("pt") is None:
+            b["pt"] = 30 if not j else 21
         box = b.get("box") or (s and s.get("box_pt"))
         if not box:
             if not j:
@@ -297,6 +314,18 @@ def build_pages(deck, template, source, plan, ev, issues, warnings, source_meta=
                 visible = "\n".join(
                     [text_of(s)] + [row["text"] for row in linked if row["kind"] == "chart-cache"]
                 )
+                # Native slide/date fields are layout metadata. Keep adjacent text
+                # and every value in the actual speaker script subject to review.
+                checked_shape = deepcopy(s) if s.find(".//a:fld", NS) is not None else s
+                for fld in checked_shape.findall(".//a:fld", NS):
+                    field_type = fld.get("type", "").lower()
+                    if field_type == "slidenum" or field_type.startswith("datetime"):
+                        for cached in fld.findall("a:t", NS):
+                            cached.text = ""
+                scientific_text = "\n".join(
+                    [text_of(checked_shape)]
+                    + [row["text"] for row in linked if row["kind"] == "chart-cache"]
+                )
                 objects.append(
                     dict(
                         id=sid,
@@ -304,7 +333,7 @@ def build_pages(deck, template, source, plan, ev, issues, warnings, source_meta=
                         text=visible,
                         kind=s.tag.split("}")[-1],
                         sources=ev.cite(refs + provenance, n),
-                        numbers=ev.check(visible, refs, p.get("derived")),
+                        numbers=ev.check(scientific_text, refs, p.get("derived")),
                         embedded_sha256=[
                             digest((ev.work / row["asset"]).read_bytes())
                             for row in linked
@@ -357,6 +386,8 @@ def build_pages(deck, template, source, plan, ev, issues, warnings, source_meta=
         actual_notes = notes_body(deck, part)
         if actual_notes != notes.strip():
             issues.append(f"p{n}: notes differ from the expected speaker text")
+        if editing and previous == script:
+            script = speech_without_markers(script, seconds, markers, warnings, n)
         combined = ev.check(
             script + "\n" + p.get("claim", "") + "\n" + " ".join(listed(p.get("uncertainty"))),
             refs,

@@ -13,6 +13,12 @@ from collections import Counter
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+import uuid
+import author
+import requirements
+import science_guard
+from layout_review import apply_layout, check_layout
+from case_io import context, failure_payload
 from contract import constraints, get_mode, project
 from evidence import Evidence, listed, read, retention, tokens, write
 from evidence import key as number_key
@@ -143,7 +149,9 @@ def verify(path, template, records, issues):
                         f"p{rec['slide']}: placeholder {idx} ({typ}) incompatible with {layout} ({target_type}). Reflow or select matching slots."
                     )
         checks.append(p)
-    return dict(unchanged_template=not changed, template_part_sha256=template.frozen, pages=checks)
+    return dict(
+        unchanged_template=not changed, template_part_sha256=template.frozen, pages=checks
+    )
 
 
 def run(args, stage):
@@ -153,14 +161,15 @@ def run(args, stage):
     inventory = index(source, work)
     files = inventory["files"]
     case = read(source / locate(files, plan.get("case"), "case.json"))
-    workorder = locate(files, plan.get("workorder"), "slide-workorder.json", False)
-    order = read(source / workorder) if workorder else case
+    workorder, order, target, initial = context(source, files, case, plan)
+    if workorder:
+        plan["workorder"] = workorder
     case_id = case["case_id"]
     if plan.get("case_id", case_id) != case_id:
         raise ValueError("Plan case_id differs from input")
     mode = get_mode(order, plan)
-    template = locate(files, plan.get("template"), "target-template.pptx")
-    start = locate(files, plan.get("start"), "starting-deck.pptx", False)
+    template = locate(files, target, "target-template.pptx")
+    start = locate(files, initial, "starting-deck.pptx", False)
     if not start and any(x in mode.lower() for x in ("edit", "adapt", "revise", "编辑", "改编")):
         raise ValueError("Missing starting deck for " + mode)
     deck = Package(source / template)
@@ -171,8 +180,11 @@ def run(args, stage):
     warnings.extend(inventory["warnings"])
     if not plan.get("slides"):
         raise ValueError("No slide plan")
-    source_plan = plan
+    spec = requirements.rules(source, files, case, order)
+    source_plan = author.expand(plan, evidence)
+    plan = source_plan
     plan, calculations = bind(plan, evidence, issues)
+    apply_layout(plan, order, case, issues, warnings, source)
     intended = plan["count"]
     budget = plan["seconds"]
     records = build_pages(
@@ -187,6 +199,9 @@ def run(args, stage):
     narrative = audit(plan, records, evidence, calculations, issues, warnings)
     changes = compare(original, records, plan, issues)
     coverage = evidence.coverage(plan)
+    ledger = requirements.assess(
+        spec, records, coverage, changes, evidence, plan, mode, issues, warnings
+    )
     missing = [r["id"] for r in coverage if r["required"] and not r["slides"]]
     if missing:
         issues.append("Required evidence not cited " + str(missing))
@@ -197,7 +212,9 @@ def run(args, stage):
                 issues.append(
                     f"p{r['slide']}: excerpt truncates a source number or label in {c['id']}. Include its sign, label and precision."
                 )
-        for obj in r["objects"] + [dict(name="notes/claim", numbers=r["notes_and_claim_numbers"])]:
+        for obj in r["objects"] + [
+            dict(name="notes/claim", numbers=r["notes_and_claim_numbers"])
+        ]:
             for number, match in obj["numbers"].items():
                 if not match["candidates"] and not match["derivation"]:
                     unbound.append(dict(slide=r["slide"], item=obj["name"], number=number))
@@ -227,7 +244,9 @@ def run(args, stage):
             previews=[],
         )
     else:
-        exported = render(pptx, stage, work, len(records), [r["title"] for r in records], sorted(fonts))
+        exported = render(
+            pptx, stage, work, len(records), [r["title"] for r in records], sorted(fonts)
+        )
     for info in exported.get("inspection", []):
         if info["page"] > len(records):
             continue
@@ -244,10 +263,13 @@ def run(args, stage):
                     "p%d: compare visible PDF signs, precision, wrapping and labels against source: %s"
                     % (info["page"], list(absent)[:20])
                 )
+    check_layout(plan, records, exported, pptx, issues, warnings)
     issues.extend(exported["issues"])
     warnings.extend(exported["warnings"])
     issues.extend(listed(plan.get("exceptions")))
-    notes = [dict(slide=r["slide"], text=r["actual_notes"], seconds=r["seconds"]) for r in records]
+    notes = [
+        dict(slide=r["slide"], text=r["actual_notes"], seconds=r["seconds"]) for r in records
+    ]
     uncertainty = listed(plan.get("uncertainty")) + [
         dict(slide=r["slide"], limits=r["uncertainty"]) for r in records if r["uncertainty"]
     ]
@@ -284,11 +306,13 @@ def run(args, stage):
         history = history + [{k: v for k, v in prev.items() if k != "history"}]
     ver = dict(
         version=version,
-        skill="paper-to-talk 1.0.0",
+        skill="paper-to-talk 2.0.1-local",
+        run_id=args.run_id,
         python=sys.version.split()[0],
         renderer=exported.get("pdf_producer", exported.get("renderer")),
         script_sha256={
-            p.name: digest(p.read_bytes()) for p in sorted(Path(__file__).resolve().parent.glob("*.py"))
+            p.name: digest(p.read_bytes())
+            for p in sorted(Path(__file__).resolve().parent.glob("*.py"))
         },
         sha256=sha,
         template_sha256=files[template]["sha256"],
@@ -337,6 +361,19 @@ def run(args, stage):
         change_log_path="changes.json",
         checks_path="checks.json",
         pptx_path=filename,
+        slide_deck_path=filename,
+        editable_source_path=filename,
+        deck_path=filename,
+        presentation_path=filename,
+        export_path=exported["pdf"],
+        export_artifact_path=exported["pdf"],
+        evidence_path="content_map.json",
+        evidence_map_path="content_map.json",
+        version_path="version.json",
+        speaker_notes_path="notes.md",
+        render_log_path="checks.json",
+        slide_count_actual=len(records),
+        status_report="review.json",
         pdf_path=exported["pdf"],
         artifacts={
             "editable_source": filename,
@@ -368,6 +405,15 @@ def run(args, stage):
             result[k] = v
     contract = case.get("output_contract", [])
     full, delivery = project(contract, result, aliases, plan, issues)
+    narrative["science"] = science_guard.audit(
+        source_plan, records, evidence, issues, warnings, delivery
+    )
+    checks["warnings"] = list(dict.fromkeys(warnings))
+    write(stage / "requirements.json", ledger)
+    write(
+        stage / "review.json",
+        author.brief_review(records, narrative, ledger, issues, warnings, unbound),
+    )
     for name, value in [
         ("plan", source_plan),
         ("story", narrative),
@@ -385,12 +431,28 @@ def run(args, stage):
     result = full
     (stage / "notes.md").write_text(
         "\n\n".join(
-            f"## {r['slide']}. {r['title']} ({r['seconds']} s)\n\n" + r["actual_notes"] for r in records
+            f"## {r['slide']}. {r['title']} ({r['seconds']} s)\n\n" + r["actual_notes"]
+            for r in records
         )
         + "\n",
         encoding="utf-8",
     )
+    issues.extend(requirements.check_paths(delivery, stage))
+    issues[:] = list(dict.fromkeys(issues))
+    if issues:
+        full["status"] = "partial"
+        if "status" in delivery:
+            delivery["status"] = "partial"
+    write(
+        stage / "review.json",
+        author.brief_review(records, narrative, ledger, issues, warnings, unbound),
+    )
+    write(stage / "checks.json", checks)
+    write(stage / "result.json", delivery)
+    if (stage / "full_record.json").exists():
+        write(stage / "full_record.json", full)
     log = dict(
+        run_id=args.run_id,
         case_id=case_id,
         seconds=round(time.monotonic() - t, 3),
         status=result["status"],
@@ -416,7 +478,9 @@ def publish(stage, out, work):
         raise ValueError("Refusing linked manifest")
     if previous.is_file():
         prev = read(previous)
-        snapshot = work / "history" / (digest(previous.read_bytes())[:16] + "-" + str(time.time_ns()))
+        snapshot = (
+            work / "history" / (digest(previous.read_bytes())[:16] + "-" + str(time.time_ns()))
+        )
         snapshot.mkdir(parents=True, exist_ok=True)
         for name in list(prev["files"]) + ["run.json"]:
             if Path(name).is_absolute() or ".." in Path(name).parts:
@@ -426,7 +490,8 @@ def publish(stage, out, work):
                 continue
             if name != "run.json" and digest(f.read_bytes()) != prev["files"][name]:
                 raise ValueError(
-                    "Output changed outside builder. Save your edits and use another --out: " + name
+                    "Output changed outside builder. Save your edits and use another --out: "
+                    + name
                 )
             (snapshot / name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(f, snapshot / name)
@@ -449,10 +514,14 @@ def main():
     ap.add_argument("--out", type=Path, default=Path("/app/output"))
     ap.add_argument("--plan", type=Path)
     ap.add_argument(
-        "--draft", action="store_true", help="Skip export; always partial. Run again without this flag."
+        "--draft",
+        action="store_true",
+        help="Skip export; always partial. Run again without this flag.",
     )
     args = ap.parse_args()
     args.plan = args.plan or args.work / "plan.json"
+    args.run_id = uuid.uuid4().hex
+    started = False
     try:
         args.work.mkdir(parents=True, exist_ok=True)
         if (
@@ -462,6 +531,11 @@ def main():
             or args.out.resolve() in args.work.resolve().parents
         ):
             raise ValueError("Keep input, work and output separate")
+        if args.out.is_symlink() or (
+            (args.out / "result.json").exists() and not (args.out / "run.json").is_file()
+        ):
+            raise ValueError("Choose an empty output or a previous builder output directory")
+        started = True
         with TemporaryDirectory(dir=args.work, prefix="build-") as tmp:
             result = run(args, Path(tmp))
             publish(Path(tmp), args.out, args.work)
@@ -484,9 +558,44 @@ def main():
         return 0 if result["status"] == "ok" else 2
     except Exception as e:
         traceback.print_exc()
-        write(args.work / "build-error.json", dict(status="failed", reason=str(e), plan=str(args.plan)))
+        fault = dict(
+            status="failed",
+            reason=str(e),
+            run_id=args.run_id,
+            plan=str(args.plan),
+            plan_sha256=digest(args.plan.read_bytes()) if args.plan.is_file() else None,
+        )
+        write(args.work / "build-error.json", fault)
+        if started:
+            try:
+                casefile = list(args.input.rglob("case.json"))
+                case = (
+                    read(casefile[0])
+                    if len(casefile) == 1
+                    and casefile[0].resolve().is_relative_to(args.input.resolve())
+                    else {}
+                )
+                ident = case.get("case_id")
+                with TemporaryDirectory(dir=args.work, prefix="failed-") as tmp:
+                    folder = Path(tmp)
+                    failure, messages = failure_payload(case, args.run_id, e)
+                    write(folder / "result.json", failure)
+                    write(
+                        folder / "run.json",
+                        dict(
+                            case_id=ident,
+                            run_id=args.run_id,
+                            status="failed",
+                            issues=messages,
+                            files={"result.json": digest((folder / "result.json").read_bytes())},
+                        ),
+                    )
+                    publish(folder, args.out, args.work)
+            except Exception as report_error:
+                print("Cannot publish failure record:", report_error, file=sys.stderr)
         print(
-            "Build failed. Previous output, if present, is not a result of this run.", file=sys.stderr
+            "Build failed. Check work/build-error.json and keep earlier snapshots separate.",
+            file=sys.stderr,
         )
         return 1
 

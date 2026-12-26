@@ -79,7 +79,7 @@
 
 - result.json 默认含 case_id、status、main_result、editable_source、export_artifact、previews、content_map、outline、compliance_checks、timing、sources、change_log、uncertainty、exceptions 等。可在计划中给 main_result 写有原文支持的总判断。fields 添加原契约要求的独有信息，如 `"fields":{"method_summary":"同一段信号下比较两种窗口"}`。不要覆盖运行状态。
 - 如需用实物路径替代内联内容或改名，用 `"deliver":{"deck":"editable_source","content_map":"content_map_path","preview":"export_artifact"}`。可用 notes_path、checks_path、change_log_path、speaker_notes、render_record、artifacts 等源键，见 build.py 的 aliases。只在原契约要求时转换。封闭根对象按 additionalProperties 限制保留字段，独立 full_record.json 保留原始结果。脚本核对常见字段声明、类型、必填、枚举、长度和本地引用。对自定义状态名、特殊文件名、复杂 JSON Schema，请在 work 写适配器，保持 case_id 和真实状态，按原约定校验后再更新 run.json 内相应哈希，保留适配前版本。
-- story.json 的 facts 列出各事实的原文、计划落点与实测落点，slides 列出主张、页序、限制和下一页标题，calculations 记录操作数、舍入和结果。讲稿语速按约每秒 4 个汉字或 2.2 个英文词作粗略提示，题面指定语速时另行计时。演讲要留指图、解释轴和停顿时间。重复度和因果词仅供复核。review 数组请记录实际检查的对象和发现。
+- story.json 的 facts 列出各事实的原文、计划落点与实测落点，slides 列出主张、页序、限制和下一页标题，calculations 记录操作数、舍入和结果。讲稿语速按约每秒 4 个汉字或 2.2 个英文词作粗略提示，题面指定语速时另行计时。演讲要留指图、解释轴和停顿时间。备注完全复读标题或页面须复查修正，近似重复和因果词用于提醒。review 数组请记录实际检查的对象和发现。
 - 核对 checks.json 的 structure 和 render。前者从已存包回查真实关系、母版、原生文字、图表缓存、工作簿、图片和讲稿，后者来自实际导出。无 PyMuPDF 时 Poppler 模式减少几何检查。PDF 中可提取文字不代表字形可见。显式检查四角、窄列、下标、负号、图例、页脚和空白图。替换字体要记名。动画、分组、跳转、裁图语义、跨应用播放仍需在目标软件确认。
 
 <a id="failure"></a>
@@ -89,3 +89,18 @@
 - 生成器将非空 exceptions、数字未绑定、页数或时间不合规、缺导出等记为 partial。遇到代码 1，先修正输入或计划重跑。无法恢复时仍在输出目录提交符合原契约的 result.json，缺失文件字段用契约认可的空值，注明原因、来源和剩余工作。不得把过期产物当成新稿。
 - 保留源计划、证据映射、变更、预览和版本记录。若要求其他文件名或格式，以任务工单为准。仅在计划与输出目录分离、且该目录专用于当前案例时重建。
 
+
+## 2.0 的复查与简写
+
+- `flow.py read` 生成 lines.tsv。单个行号可直接放入 refs、calc.args、cell_refs 或 unit_ref，脚本按原始材料重新索引，展开为可定位原文。`"facts":{"a":{"line":"L0123456789","owner":"本文","kind":"result"}}` 将摘录绑定为 @a。跨行时使用 id 和 quote。若连续引文只改动已有空白，且规范化后唯一匹配，恢复原串并在 story 记录。禁止替换正负号或小数精度。
+- `calc.subjects` 的两个名称按 args 顺序排列，可写 `[["长窗","Long window"],["短窗","Short window"]]`。`calc.metric` 可用指标名或别名数组。检查会比对部分中英方向句、否定、归属与摘要，不能证明所有翻译、因果、统计推断或多组交互。裁图可在 image 内加 `"landmarks":["Short window","Long window"]`。仅列选区内应当可取的原始文字。缺文字或标签有歧义时目视比对原图和裁取结果。
+- 工单 constraints 中识别 title_pt、body_pt、inherit_template_sizes、footer（text、number、date）及 dynamic_slide_numbers。表格 block.header_color 可锁定模板要求的颜色。检查导出的可读性。旧讲稿仅剥离核实过的自动标记后检查科研数字。
+- 入口 `flow.py read|draft|deliver|verify`。read 只编目，deliver 完整构建并复核。requirements.json 记录输入要求和回读依据，review.json 集中列出待修数字、需人工解释的条目和标题序列。语言信号只筛查明显不匹配。全源模式核查材料文件，并列出未映射行。逐段必留需另列 required 或 required_paths。运行目录仅放本轮产物，失败时原版本转存 work/history 并写入失败摘要，仍须按原契约补全可交付部分。带自定义 --plan 时 verify.py 传同一路径。仅复查历史快照时使用 verify.py --historical。
+
+## 2.0.1-local 兼容性修复
+
+若 case.json 用 order 或 workorder 等字段声明本地 JSON 路径，先按该路径解析。工单中的模板和原稿可使用相对输入路径或工单的同级文件名。必要时显式给出输入根目录相对路径。在原工单与计划存在冲突时先查明指向，不覆盖原件。自由文本要求逐项保留，由 Agent 读原稿并核实。
+
+构建失败会保留当前契约的必要字段，未知路径使用 null，未知列表使用空数组，不伪造可用文件。若契约不允许缺失值，查看 run.json 的 issues，修正错误重建。无法交付时明确标注仍未满足的字段。检查器还不能把所有自然语言字段声明转换成严格类型。
+
+实际执行时优先使用 flow.py deliver。若任务需要原位替换既有形状且保留目标模板样页，先核对是否可以用目标模板作为编辑基底。不要用重排逻辑覆盖锁定区域。若必须自编兼容脚本，逐项记录调用过的工具、尺寸、版式、字号、来源与实物导出检查，不能将只完成材料索引描述为通过整套复核。
